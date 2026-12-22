@@ -1,4 +1,4 @@
-﻿"""
+"""
 ChainSentry Headless CLI — Software Supply Chain Security Analyzer.
 
 Provides standalone command-line execution for CI/CD pipelines and evaluator benchmarks:
@@ -24,7 +24,9 @@ from backend.ingestion.workspace import RepositoryWorkspace
 from backend.models.domain import Repository
 from backend.models.enums import ScanStatus
 from backend.pipeline import run_scan
+from backend.pipeline.diff import compute_pr_diff_results
 from backend.remediation.gate import evaluate_ci_gate
+from backend.remediation.markdown import generate_markdown_report
 from backend.remediation.sarif import generate_sarif_report
 from backend.remediation.sbom import generate_cyclonedx_sbom
 
@@ -70,7 +72,10 @@ def run_cli_scan(
     output_sarif: Optional[str] = None,
     output_sbom: Optional[str] = None,
     output_json: Optional[str] = None,
+    output_markdown: Optional[str] = None,
     enforce_gate: bool = False,
+    pr_diff: bool = False,
+    base_branch: str = "main",
     quiet: bool = False,
 ) -> int:
     """
@@ -98,6 +103,14 @@ def run_cli_scan(
     )
 
     result = run_scan(scan_id, workspace, repo_meta)
+    base_result: Optional[Dict[str, Any]] = None
+
+    if pr_diff:
+        result, base_result = compute_pr_diff_results(
+            target_path=path,
+            current_result=result,
+            base_branch=base_branch,
+        )
 
     status = result.get("status", ScanStatus.COMPLETED.value)
     score = result.get("score", 100.0)
@@ -110,12 +123,18 @@ def run_cli_scan(
     if not quiet:
         # 1. Print Summary Card
         score_color = GREEN if score >= 80 else (YELLOW if score >= 50 else RED)
-        sys.stdout.write(f"{BOLD}Security Score:{RESET} {score_color}{score:.1f}/100 ({risk_level}){RESET}\n")
+        delta_note = ""
+        if pr_diff and result.get("score_delta") is not None:
+            d_val = float(result["score_delta"])
+            sign = "+" if d_val > 0 else ""
+            delta_note = f" | Delta vs {base_branch}: {sign}{d_val:.1f}"
+        sys.stdout.write(f"{BOLD}Security Score:{RESET} {score_color}{score:.1f}/100 ({risk_level}){delta_note}{RESET}\n")
         sys.stdout.write(
             f"{BOLD}Dependencies Analyzed:{RESET} {len(dependencies)} total "
             f"({direct_deps} direct, {transitive_deps} transitive)\n"
         )
-        sys.stdout.write(f"{BOLD}Total Findings:{RESET} {len(findings)}\n\n")
+        findings_hdr = "New Findings (PR Diff)" if pr_diff else "Total Findings"
+        sys.stdout.write(f"{BOLD}{findings_hdr}:{RESET} {len(findings)}\n\n")
 
         # 2. Print Findings Table
         if findings:
@@ -161,9 +180,23 @@ def run_cli_scan(
         if not quiet:
             sys.stdout.write(f"{GREEN}[OK] Exported Raw Scan JSON:{RESET} {json_path}\n")
 
+    # Evaluate gate early so Markdown report can include gate status if needed
+    gate_eval = evaluate_ci_gate(result) if enforce_gate else None
+
+    if output_markdown:
+        md_path = Path(output_markdown)
+        md_text = generate_markdown_report(
+            result,
+            base_scan_data=base_result,
+            pr_diff=pr_diff,
+            gate_result=gate_eval,
+        )
+        md_path.write_text(md_text, encoding="utf-8")
+        if not quiet:
+            sys.stdout.write(f"{GREEN}[OK] Exported Markdown Report:{RESET} {md_path}\n")
+
     # 4. CI/CD Gate Evaluation
-    if enforce_gate:
-        gate_eval = evaluate_ci_gate(result)
+    if enforce_gate and gate_eval is not None:
         passed = gate_eval["passed"]
         if not quiet:
             sys.stdout.write("\n" + "=" * 40 + "\n")
@@ -189,6 +222,19 @@ def main() -> None:
     parser.add_argument("--sarif", dest="sarif_out", help="Path to write SARIF v2.1.0 report")
     parser.add_argument("--sbom", dest="sbom_out", help="Path to write CycloneDX v1.5 JSON SBOM")
     parser.add_argument("--json", dest="json_out", help="Path to write raw scan result JSON")
+    parser.add_argument("--markdown", dest="markdown_out", help="Path to write Markdown PR comment report")
+    parser.add_argument(
+        "--pr-diff",
+        "--changed-only",
+        dest="pr_diff",
+        action="store_true",
+        help="Compare manifests against base git branch and highlight only newly introduced risks",
+    )
+    parser.add_argument(
+        "--base-branch",
+        default="main",
+        help="Base git branch to compare against in --pr-diff mode (default: main)",
+    )
     parser.add_argument(
         "--gate",
         action="store_true",
@@ -203,7 +249,10 @@ def main() -> None:
         output_sarif=args.sarif_out,
         output_sbom=args.sbom_out,
         output_json=args.json_out,
+        output_markdown=args.markdown_out,
         enforce_gate=args.gate,
+        pr_diff=args.pr_diff,
+        base_branch=args.base_branch,
         quiet=args.quiet,
     )
     sys.exit(exit_code)

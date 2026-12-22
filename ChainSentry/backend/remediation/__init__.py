@@ -1,4 +1,4 @@
-﻿"""
+"""
 Remediation and Compliance Export Engine for ChainSentry.
 
 Provides:
@@ -10,9 +10,11 @@ Provides:
 from backend.remediation.sbom import generate_cyclonedx_sbom
 from backend.remediation.sarif import generate_sarif_report
 from backend.remediation.gate import evaluate_ci_gate
+from backend.remediation.markdown import generate_markdown_report
 
 __all__ = [
     "generate_cyclonedx_sbom",
     "generate_sarif_report",
     "evaluate_ci_gate",
+    "generate_markdown_report",
 ]

@@ -1,0 +1,127 @@
+name: ChainSentry Supply Chain Security Scan
+
+on:
+  pull_request:
+    branches: [main, master]
+  workflow_call:
+    inputs:
+      target-path:
+        description: "Directory path to scan"
+        required: false
+        type: string
+        default: "."
+      base-branch:
+        description: "Base git branch for PR diff comparison"
+        required: false
+        type: string
+        default: "main"
+      pr-diff:
+        description: "Only highlight newly introduced findings vs base branch"
+        required: false
+        type: boolean
+        default: true
+      fail-on-gate:
+        description: "Fail the build if P0/Critical findings exist"
+        required: false
+        type: boolean
+        default: true
+      chainsentry-dir:
+        description: "Directory containing ChainSentry backend package"
+        required: false
+        type: string
+        default: "ChainSentry"
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+
+jobs:
+  chainsentry-scan:
+    name: ChainSentry Static Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ChainSentry dependencies
+        working-directory: ${{ inputs.chainsentry-dir || 'ChainSentry' }}
+        run: python -m pip install --no-cache-dir -r requirements.txt
+
+      - name: Run ChainSentry static scan
+        id: scan
+        working-directory: ${{ inputs.chainsentry-dir || 'ChainSentry' }}
+        env:
+          TARGET_PATH: ${{ inputs.target-path || '.' }}
+          BASE_BRANCH: ${{ inputs.base-branch || github.base_ref || 'main' }}
+          PR_DIFF: ${{ inputs.pr-diff != false }}
+          FAIL_ON_GATE: ${{ inputs.fail-on-gate != false }}
+        run: |
+          ARGS=("$TARGET_PATH" --sarif "${{ github.workspace }}/chainsentry.sarif" --markdown "${{ github.workspace }}/chainsentry-report.md")
+          if [ "$PR_DIFF" = "true" ]; then
+            ARGS+=(--pr-diff --base-branch "$BASE_BRANCH")
+          fi
+          if [ "$FAIL_ON_GATE" = "true" ]; then
+            ARGS+=(--gate)
+          fi
+
+          set +e
+          python -m backend.cli "${ARGS[@]}"
+          EXIT_CODE=$?
+          set -e
+
+          echo "gate_exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload SARIF report to GitHub Code Scanning
+        if: always() && hashFiles('chainsentry.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: chainsentry.sarif
+          category: chainsentry-supply-chain
+
+      - name: Post PR Security Comment
+        if: always() && github.event_name == 'pull_request' && hashFiles('chainsentry-report.md') != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('chainsentry-report.md', 'utf8');
+            const marker = '<!-- chainsentry-pr-comment -->';
+            const commentBody = `${marker}\n${body}`;
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body: commentBody,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: commentBody,
+              });
+            }
+
+      - name: Enforce ChainSentry Quality Gate
+        if: steps.scan.outputs.gate_exit_code != '0'
+        run: |
+          echo "ChainSentry Quality Gate failed: P0/Critical findings detected."
+          exit 1
